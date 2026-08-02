@@ -1,0 +1,27 @@
+# Node.js
+frontend/node_modules/
+
+# Build folders
+dist/
+build/
+
+# Python virtual environments
+venv/
+.venv/
+backend/venv/
+backend/.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Environment files
+.env
+backend/.env
+
+# Operating System files
+.DS_Store
+Thumbs.db
+
+# VS Code
+.vscode/
