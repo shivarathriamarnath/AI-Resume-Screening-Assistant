@@ -277,7 +277,7 @@ resume-screener/
 
 ## Welcome Screen
 
-![Welcome](screenshots/intro.png)
+![Welcome](screenshots/Intro.png)
 
 ---
 
@@ -289,13 +289,13 @@ resume-screener/
 
 ## Resume Analysis
 
-![Analysis](screenshots/input-analysing.png)
+![Analysis](screenshots/Input-Analysing.png)
 
 ---
 
 ## Analysis Report
 
-![Report](screenshots/report.png)
+![Report](screenshots/Report.png)
 
 ---
 
