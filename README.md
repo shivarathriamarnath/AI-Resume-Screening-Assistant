@@ -283,7 +283,7 @@ resume-screener/
 
 ## Resume Upload
 
-![Upload](screenshots/body.png)
+![Upload](screenshots/Body.png)
 
 ---
 
