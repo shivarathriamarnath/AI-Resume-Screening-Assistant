@@ -1,178 +1,359 @@
+
 import os
 import io
 import json
 import re
 
-from dotenv import load_dotenv
-
-load_dotenv()
-
+from pathlib import Path
 from typing import List
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 
 import pdfplumber
-import docx  # python-docx
+import docx
+
 from google import genai
 
-app = FastAPI(title="AI Resume Screening Assistant")
 
-# Allows the frontend to communicate with the backend API.
+# ==========================================
+# 1. LOAD ENVIRONMENT VARIABLES
+# ==========================================
+
+BASE_DIR = Path(__file__).resolve().parent
+
+load_dotenv(BASE_DIR / ".env")
+
+API_KEY = os.getenv("GEMINI_API_KEY")
+
+if not API_KEY:
+    raise RuntimeError(
+        "GEMINI_API_KEY is missing. Please add it to backend/.env"
+    )
+
+
+# ==========================================
+# 2. GEMINI AI CONFIGURATION
+# ==========================================
+
+client = genai.Client(api_key=API_KEY)
+
+MODEL_NAME = "gemini-2.5-flash"
+
+
+# ==========================================
+# 3. FASTAPI APPLICATION
+# ==========================================
+
+app = FastAPI(
+    title="AI Resume Screening Assistant",
+    description="AI-powered resume screening using Google Gemini",
+    version="1.0.0"
+)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-''' ---------- AI Client ----------
-Reads the Gemini API key from the .env file for security.
-Uses the Google GenAI SDK to connect with the Gemini AI model.'''
 
+# ==========================================
+# 4. RESUME TEXT EXTRACTION
+# ==========================================
 
-client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-MODEL_NAME = "models/gemini-3.5-flash"  # simple, single place to change models
-
-
-# Helpers: extract text from uploaded resumes 
 def extract_text_from_pdf(file_bytes: bytes) -> str:
+
     text = ""
-    with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-        for page in pdf.pages:
-            page_text = page.extract_text()
-            if page_text:
-                text += page_text + "\n"
+
+    try:
+        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+
+            for page in pdf.pages:
+
+                page_text = page.extract_text()
+
+                if page_text:
+                    text += page_text + "\n"
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"PDF extraction failed: {str(e)}"
+        )
+
     return text.strip()
 
 
 def extract_text_from_docx(file_bytes: bytes) -> str:
-    document = docx.Document(io.BytesIO(file_bytes))
-    return "\n".join(p.text for p in document.paragraphs).strip()
+
+    try:
+        document = docx.Document(io.BytesIO(file_bytes))
+
+        return "\n".join(
+            paragraph.text
+            for paragraph in document.paragraphs
+        ).strip()
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"DOCX extraction failed: {str(e)}"
+        )
 
 
-def extract_resume_text(upload: UploadFile, raw_bytes: bytes) -> str:
-    filename = (upload.filename or "").lower()
+def extract_resume_text(
+    filename: str,
+    raw_bytes: bytes
+) -> str:
+
+    filename = filename.lower()
+
     if filename.endswith(".pdf"):
+
         return extract_text_from_pdf(raw_bytes)
+
     elif filename.endswith(".docx"):
+
         return extract_text_from_docx(raw_bytes)
+
     else:
-        # fall back: try decoding as plain text
-        try:
-            return raw_bytes.decode("utf-8", errors="ignore")
-        except Exception:
-            raise HTTPException(400, f"Unsupported file type: {upload.filename}")
+
+        raise HTTPException(
+            status_code=400,
+            detail="Only PDF and DOCX resume files are supported."
+        )
 
 
-# AI prompt & call 
-PROMPT_TEMPLATE = """You are an expert technical recruiter and hiring manager.
-Compare the RESUME below against the JOB DESCRIPTION and return your analysis
-as STRICT JSON only - no markdown, no commentary, no code fences.
+# ==========================================
+# 5. GEMINI AI PROMPT
+# ==========================================
 
-JSON shape you must return:
-{{
-  "candidate_name": "string (best guess from resume, or 'Candidate')",
-  "match_score": integer 0-100,
-  "strengths": ["string", ...],
-  "missing_skills": ["string", ...],
-  "matched_skills": ["string", ...],
-  "interview_questions": ["string", ...]  (exactly 5),
-  "hiring_recommendation": "string (2-3 sentences)",
-  "role_recommendations": ["string", ...],
-  "training_recommendations": ["string", ...]
-}}
+PROMPT_TEMPLATE = """
+You are an expert technical recruiter.
+
+Analyze the candidate resume against the job description.
+
+Return STRICT JSON only.
+Do not include Markdown or code fences.
+
+Required JSON structure:
+
+{
+    "candidate_name": "Candidate name",
+    "match_score": 75,
+    "strengths": [],
+    "missing_skills": [],
+    "matched_skills": [],
+    "interview_questions": [
+        "Question 1",
+        "Question 2",
+        "Question 3",
+        "Question 4",
+        "Question 5"
+    ],
+    "hiring_recommendation": "Recommendation",
+    "role_recommendations": [],
+    "training_recommendations": []
+}
+
+Rules:
+- Match score must be an integer between 0 and 100.
+- Provide exactly five interview questions.
+- Use only information supported by the resume and job description.
+- Do not invent candidate qualifications.
 
 JOB DESCRIPTION:
+
 {jd}
 
 RESUME:
+
 {resume}
 """
 
 
+# ==========================================
+# 6. GEMINI AI ANALYSIS
+# ==========================================
+
 def call_ai(resume_text: str, jd_text: str) -> dict:
-    if not os.environ.get("GEMINI_API_KEY"):
+
+    if not API_KEY:
+
         raise HTTPException(
-            500,
-            "Server is missing GEMINI_API_KEY. Set it as an environment variable."
+            status_code=500,
+            detail="Gemini API key is missing."
         )
 
-    prompt = PROMPT_TEMPLATE.format(jd=jd_text, resume=resume_text)
+    prompt = PROMPT_TEMPLATE.format(
+        jd=jd_text,
+        resume=resume_text
+    )
 
     try:
+
         response = client.models.generate_content(
             model=MODEL_NAME,
-            contents=prompt,
+            contents=prompt
         )
-    except Exception as e:
-        raise HTTPException(502, f"AI provider error: {str(e)}")
 
-    raw_text = response.text or ""
+        raw_text = response.text or ""
 
-    # Remove markdown code fences if Gemini returns them
-    cleaned = re.sub(r"^```json\s*|\s*```$", "", raw_text.strip())
+        cleaned = re.sub(
+            r"^```(?:json)?\s*|\s*```$",
+            "",
+            raw_text.strip(),
+            flags=re.IGNORECASE
+        )
 
-    try:
         data = json.loads(cleaned)
+
+        if not isinstance(data, dict):
+            raise ValueError("AI response must be a JSON object.")
+
+        score = data.get("match_score")
+
+        if (
+            not isinstance(score, int)
+            or isinstance(score, bool)
+            or not 0 <= score <= 100
+        ):
+            raise ValueError("Invalid match score.")
+
+        questions = data.get("interview_questions")
+
+        if not isinstance(questions, list) or len(questions) != 5:
+            raise ValueError("AI must return exactly five questions.")
+
+        return data
+
+    except HTTPException:
+        raise
+
     except json.JSONDecodeError:
+
         raise HTTPException(
-            502,
-            "AI returned an unexpected format. Please try again."
+            status_code=502,
+            detail="Gemini returned invalid JSON. Please try again."
         )
 
-    return data
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"Gemini AI error: {str(e)}"
+        )
 
 
-# API models 
-class ScreenResult(BaseModel):
-    filename: str
-    result: dict
+# ==========================================
+# 7. HEALTH CHECK API
+# ==========================================
+
+@app.get("/")
+def home():
+
+    return {
+        "message": "AI Resume Screening Assistant is running!"
+    }
 
 
-#  Routes 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
 
+    return {
+        "status": "ok",
+        "message": "Backend is working successfully"
+    }
+
+
+# ==========================================
+# 8. RESUME SCREENING API
+# ==========================================
 
 @app.post("/api/screen")
 async def screen_resumes(
-    job_description: str = Form(...),
-    resume_text: str = Form(default=""),
-    files: List[UploadFile] = File(default=[]),
-):
-    print(">>> screen_resumes() called")
-    """
-    Accepts:
-      - job_description (required, text)
-      - EITHER resume_text (pasted text) OR one/more resume files (PDF/DOCX)
-    Returns a list of results, one per resume, so multiple resumes can be compared.
-    """
-    if not job_description.strip():
-        raise HTTPException(400, "Job description is required.")
 
-    resumes_to_process = []  # list of (label, text)
+    job_description: str = Form(...),
+
+    resume_text: str = Form(default=""),
+
+    files: List[UploadFile] = File(default=[])
+
+):
+
+    if not job_description.strip():
+
+        raise HTTPException(
+            status_code=400,
+            detail="Job description is required."
+        )
+
+    resumes_to_process = []
+
+    # Pasted resume text
 
     if resume_text.strip():
-        resumes_to_process.append(("Pasted Resume", resume_text.strip()))
 
-    for f in files:
-        raw = await f.read()
-        text = extract_resume_text(f, raw)
-        if not text.strip():
-            raise HTTPException(400, f"Could not extract text from {f.filename}.")
-        resumes_to_process.append((f.filename, text))
+        resumes_to_process.append(
+            ("Pasted Resume", resume_text.strip())
+        )
+
+    # Uploaded resume files
+
+    for file in files:
+
+        raw_bytes = await file.read()
+
+        extracted_text = extract_resume_text(
+            file.filename or "",
+            raw_bytes
+        )
+
+        if not extracted_text:
+
+            raise HTTPException(
+                status_code=400,
+                detail=f"Could not extract text from {file.filename}"
+            )
+
+        resumes_to_process.append(
+            (file.filename, extracted_text)
+        )
 
     if not resumes_to_process:
-        raise HTTPException(400, "Provide a resume file or pasted resume text.")
+
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a resume or paste resume text."
+        )
 
     results = []
-    for label, text in resumes_to_process:
-        analysis = call_ai(text, job_description)
-        results.append({"filename": label, "result": analysis})
 
-    # Sort best match first, useful for the multi-resume comparison view
-    results.sort(key=lambda r: r["result"].get("match_score", 0), reverse=True)
-    return {"results": results}
+    for filename, resume in resumes_to_process:
+
+        analysis = call_ai(
+            resume_text=resume,
+            jd_text=job_description
+        )
+
+        results.append({
+            "filename": filename,
+            "result": analysis
+        })
+
+    # Sort candidates by match score
+
+    results.sort(
+        key=lambda item: item["result"]["match_score"],
+        reverse=True
+    )
+
+    return {
+        "success": True,
+        "total_resumes": len(results),
+        "results": results
+    }
